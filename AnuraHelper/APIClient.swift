@@ -50,10 +50,13 @@ struct APIRequest {
 
 extension APIClient {
     static func getStudies() async throws -> [String: [StudyResponse]] {
+        // Snapshot users on MainActor to avoid concurrent access.
+        let users = await MainActor.run { SharedUsers }
+
         var studiesDic = [String: [StudyResponse]]()
         var errors = [Error]()
         await withTaskGroup(of: Result<(String, [StudyResponse]), Error>.self) { group in
-            for user in SharedUsers {
+            for user in users {
                 group.addTask {
                     do {
                         let studies = try await APIClient.getStudies(orgName: user.orgName, region: user.region, limit: 20)
@@ -83,17 +86,22 @@ extension APIClient {
         var endDateStr: String? = nil
         if let startDate = startDate { dateStr = startDate.toUTCString() }
         if let endDate = endDate { endDateStr = endDate.toUTCString() }
-        
+
+        // Build lookup map on MainActor once.
+        let userByKey: [String: User] = await MainActor.run {
+            Dictionary(uniqueKeysWithValues: SharedUsers.map { ($0.key, $0) })
+        }
+
         for (key, studies) in studyDic {
             var updatedStudies: [StudyResponse] = studies
             let startDateStr = billingDateDic?[key]?.toUTCString() ?? dateStr
-            let region = SharedUsers.first(where: { $0.key == key })?.region ?? .china
-            let orgName = SharedUsers.first(where: { $0.key == key })?.orgName ?? ""
+            let region = userByKey[key]?.region ?? .china
+            let orgName = userByKey[key]?.orgName ?? ""
 
             var nextIndex = 0
             try await withThrowingTaskGroup(of: (Int, Int?, Int?).self) { group in
-                // 先启动最多2个任务
-                while nextIndex < min(10, studies.count) {
+                // 先启动最多N个任务
+                while nextIndex < min(2, studies.count) {
                     let index = nextIndex
                     let study = studies[index]
                     group.addTask {
@@ -145,6 +153,23 @@ extension APIClient {
         )
         return try JSONDecoder().decode(LoginResponse.self, from: data)
     }
+
+    /// Renew an access token using a refresh token.
+    /// Body must include both current Token and RefreshToken.
+    static func renewToken(token: String, refreshToken: String, region: Region) async throws -> LoginResponse {
+        let body: [String: Any] = [
+            "Token": token,
+            "RefreshToken": refreshToken
+        ]
+        let data = try await APIClient.shared.sendRequest(
+            urlString: region.host + "/auths/renew",
+            method: .post,
+            urlParameters: nil,
+            body: body,
+            headers: nil
+        )
+        return try JSONDecoder().decode(LoginResponse.self, from: data)
+    }
         
     static func getStudies(orgName: String, region: Region, limit: Int) async throws -> [StudyResponse] {
         let urlParameters: [String: Any] = ["Limit": limit]
@@ -164,7 +189,7 @@ extension APIClient {
         return try await getMeasurementsWithRetry(orgName: orgName, region: region, studyID: studyID, statusID: statusID, date: date, endDate: endDate, retryCount: 0)
     }
     
-    /// 带重试的 getMeasurements，最大重试5次
+    /// 带重试的 getMeasurements：仅在 GET 且解码失败时重试，最多 3 次，指数退避 + 抖动
     private static func getMeasurementsWithRetry(orgName: String, region: Region, studyID: String, statusID: String? = nil, date: String? = nil, endDate: String? = nil, retryCount: Int) async throws -> [MeasurementResponse] {
         do {
             var urlParameters: [String: Any] = ["Limit": 1,
@@ -177,16 +202,44 @@ extension APIClient {
                 method: .get,
                 urlParameters: urlParameters,
                 body: nil,
-                headers: authHeader(orgName + region.tag),
+                headers: await authHeader(orgName + region.tag),
                 key: orgName + region.tag
             )
             return try JSONDecoder().decode([MeasurementResponse].self, from: data)
         } catch {
-            if (error is DecodingError) && retryCount < 100  {
-                return try await getMeasurementsWithRetry(orgName: orgName, region: region, studyID: studyID, statusID: statusID, date: date, endDate: endDate, retryCount: retryCount + 1)
-            } else {
+            // Retry only on idempotent GETs and only for decoding errors.
+            let maxRetries = 3
+            let isIdempotent = true // this API call is GET
+
+            guard isIdempotent,
+                  (error is DecodingError),
+                  retryCount < maxRetries else {
                 throw error
             }
+
+            // Exponential backoff: 250ms * 2^n + jitter(0...100ms)
+            let baseDelayMs: UInt64 = 250
+            let jitterMs: UInt64 = UInt64.random(in: 0...100)
+            let delayMs = (baseDelayMs << UInt64(retryCount)) + jitterMs
+
+            // Log distinct decode failures (avoid hammering silently).
+            NSLog("[APIClient] DecodingError in getMeasurements (attempt %d/%d). Backing off %dms. Error: %@",
+                  retryCount + 1,
+                  maxRetries,
+                  delayMs,
+                  String(describing: error))
+
+            try await Task.sleep(nanoseconds: delayMs * 1_000_000)
+
+            return try await getMeasurementsWithRetry(
+                orgName: orgName,
+                region: region,
+                studyID: studyID,
+                statusID: statusID,
+                date: date,
+                endDate: endDate,
+                retryCount: retryCount + 1
+            )
         }
     }
     
@@ -207,13 +260,45 @@ extension APIClient {
 
     
     static func authHeader(_ key: String) async throws -> [String: String] {
-        // 优先从SharedUsers获取token
-        let token = SharedUsers.first(where: { $0.key == key })?.token
-            ?? UserStorage.load().first(where: { $0.key == key })?.token
-        guard let token = token else {
+        // Read access token from Keychain.
+        let token = try AccessTokenStore.load(for: key)
+        guard let token, !token.isEmpty else {
             throw NSError(domain: "APIClient", code: -4, userInfo: [NSLocalizedDescriptionKey: "未找到对应组织的授权Token"])
         }
         return ["Authorization": "Bearer \(token)"]
+    }
+}
+
+/// Error type that preserves HTTP status codes so refresh logic can depend on 401/403
+/// rather than brittle message parsing.
+struct HTTPStatusError: LocalizedError {
+    let statusCode: Int
+    let message: String
+    let responseData: Data?
+    let url: URL?
+
+    var errorDescription: String? { message }
+
+    var isUnauthorized: Bool { statusCode == 401 || statusCode == 403 }
+}
+
+// MARK: - Token refresh coordination
+actor TokenRefreshCoordinator {
+    static let shared = TokenRefreshCoordinator()
+    private var inFlight: [String: Task<Void, Error>] = [:]
+
+    /// Ensures only one refresh happens at a time per `key`.
+    func refreshIfNeeded(for key: String, operation: @escaping @Sendable () async throws -> Void) async throws {
+        if let existing = inFlight[key] {
+            try await existing.value
+            return
+        }
+        let task = Task {
+            try await operation()
+        }
+        inFlight[key] = task
+        defer { inFlight[key] = nil }
+        try await task.value
     }
 }
 
@@ -221,11 +306,11 @@ extension APIClient {
 class APIClient {
     static let shared = APIClient()
     private init() {}
-    
+
     func request(_ apiRequest: APIRequest, completion: @escaping (Result<Data, Error>) -> Void) {
         var requestURL = apiRequest.url
         var request: URLRequest
-        
+
         if apiRequest.method == .get, let params = apiRequest.parameters {
             var urlComponents = URLComponents(url: apiRequest.url, resolvingAgainstBaseURL: false)
             urlComponents?.queryItems = params.map { key, value in
@@ -242,13 +327,11 @@ class APIClient {
         apiRequest.headers?.forEach { key, value in
             request.setValue(value, forHTTPHeaderField: key)
         }
-        
+
         if apiRequest.method == .post, let params = apiRequest.parameters {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try? JSONSerialization.data(withJSONObject: params, options: [])
         }
-        
-//         print("API->: \(requestURL)")
 
         let task = URLSession.shared.dataTask(with: request) { data, response, error in
             if let error = error {
@@ -259,6 +342,33 @@ class APIClient {
                 completion(.failure(NSError(domain: "APIClient", code: -1, userInfo: [NSLocalizedDescriptionKey: "No data"])))
                 return
             }
+
+            // Preserve HTTP status code for reliable auth refresh decisions.
+            if let http = response as? HTTPURLResponse {
+                let code = http.statusCode
+                // Treat any non-2xx as an error (even if body isn't ErrorResponse).
+                if !(200...299).contains(code) {
+                    // Prefer server-provided error body message.
+                    if let errorResponse = try? JSONDecoder().decode(ErrorResponse.self, from: data) {
+                        var errorMsg = errorResponse.Message
+                        if errorMsg.isEmpty {
+                            errorMsg = "发生错误：\(errorResponse.Code)"
+                        }
+                        completion(.failure(HTTPStatusError(statusCode: code,
+                                                           message: errorMsg,
+                                                           responseData: data,
+                                                           url: requestURL)))
+                        return
+                    }
+                    completion(.failure(HTTPStatusError(statusCode: code,
+                                                       message: HTTPURLResponse.localizedString(forStatusCode: code),
+                                                       responseData: data,
+                                                       url: requestURL)))
+                    return
+                }
+            }
+
+            // Backward compatible: if server returns an ErrorResponse with 2xx (unusual), still treat as error.
             if let errorResponse = try? JSONDecoder().decode(ErrorResponse.self, from: data) {
                 var errorMsg = errorResponse.Message
                 if errorMsg.isEmpty {
@@ -268,6 +378,7 @@ class APIClient {
                 completion(.failure(apiError))
                 return
             }
+
             completion(.success(data))
         }
         task.resume()
@@ -335,6 +446,27 @@ class APIClient {
         headers: [String: String]? = nil,
         key: String
     ) async throws -> Data {
+        return try await sendRequestWithTokenRefresh(
+            urlString: urlString,
+            method: method,
+            urlParameters: urlParameters,
+            body: body,
+            headers: headers,
+            key: key,
+            didRefresh: false
+        )
+    }
+
+    /// Internal helper: ensure a single refresh attempt per request to avoid refresh loops.
+    private func sendRequestWithTokenRefresh(
+        urlString: String,
+        method: HTTPMethod,
+        urlParameters: [String: Any]?,
+        body: [String: Any]?,
+        headers: [String: String]?,
+        key: String,
+        didRefresh: Bool
+    ) async throws -> Data {
         do {
             return try await sendRequest(
                 urlString: urlString,
@@ -344,27 +476,79 @@ class APIClient {
                 headers: headers
             )
         } catch {
-            if (error as NSError).code == -1,
-               let userIdx = SharedUsers.firstIndex(where: { $0.key == key }) {
-                let user = SharedUsers[userIdx]
-                // 自动刷新token
-                let loginResponse = try await APIClient.login(email: user.email, password: user.password, org: user.orgName, region: user.region)
-                // 更新token到SharedUsers和UserStorage
-                var updatedUser = user
-                updatedUser.token = loginResponse.Token
-                SharedUsers[userIdx] = updatedUser
-                UserStorage.save(users: SharedUsers)
-                // 重试原请求
-                return try await sendRequest(
-                    urlString: urlString,
-                    method: method,
-                    urlParameters: urlParameters,
-                    body: body,
-                    headers: APIClient.authHeader(key)
-                )
-            } else {
+            // Only attempt refresh ONCE per request.
+            guard didRefresh == false else { throw error }
+
+            // Only attempt token refresh on explicit HTTP 401/403.
+            guard let httpErr = error as? HTTPStatusError, httpErr.isUnauthorized else {
                 throw error
             }
+
+            let user: User? = await MainActor.run {
+                SharedUsers.first(where: { $0.key == key })
+            }
+            guard let user else { throw error }
+
+            // Ensure refresh is serialized per org key to avoid duplicate renews.
+            try await TokenRefreshCoordinator.shared.refreshIfNeeded(for: key) {
+                // Refresh token must come from Keychain.
+                let refreshTokenOpt = try RefreshTokenStore.load(for: user.key)
+                guard let refreshToken = refreshTokenOpt, !refreshToken.isEmpty else {
+                    throw NSError(domain: "APIClient", code: -5, userInfo: [NSLocalizedDescriptionKey: "Refresh token missing. Please log in again."])
+                }
+
+                // Current access token must come from Keychain as well.
+                let currentTokenOpt = try AccessTokenStore.load(for: user.key)
+                let currentToken = currentTokenOpt ?? ""
+
+                // IMPORTANT: Never re-auth with password here. Renew only via refresh-token endpoint.
+                let renewResponse = try await APIClient.renewToken(token: currentToken, refreshToken: refreshToken, region: user.region)
+
+                if !renewResponse.RefreshToken.isEmpty {
+                    try AccessTokenStore.save(renewResponse.Token, for: user.key)
+                    try RefreshTokenStore.save(renewResponse.RefreshToken, for: user.key)
+                } else if !renewResponse.Token.isEmpty {
+                    try AccessTokenStore.save(renewResponse.Token, for: user.key)
+                }
+            }
+
+            // Retry original request exactly once (with refreshed Keychain token).
+            let refreshedHeaders = try await APIClient.authHeader(key)
+            return try await sendRequestWithTokenRefresh(
+                urlString: urlString,
+                method: method,
+                urlParameters: urlParameters,
+                body: body,
+                headers: refreshedHeaders,
+                key: key,
+                didRefresh: true
+            )
+        }
+    }
+}
+
+// MARK: - APIClient Extension (Session Validation)
+extension APIClient {
+    /// Lightweight token validation for session resume.
+    /// - Returns: true if the token is valid and API is reachable; false otherwise.
+    static func validateSession(key: String) async -> Bool {
+        let user: User? = await MainActor.run {
+            SharedUsers.first(where: { $0.key == key })
+        }
+        guard let user else { return false }
+        do {
+            let headers = try await authHeader(key)
+            let _ = try await APIClient.shared.sendRequestWithTokenRefresh(
+                urlString: user.region.host + "/studies",
+                method: .get,
+                urlParameters: ["Limit": 1],
+                body: nil,
+                headers: headers,
+                key: key
+            )
+            return true
+        } catch {
+            return false
         }
     }
 }

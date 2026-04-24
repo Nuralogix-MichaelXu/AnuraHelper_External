@@ -12,7 +12,8 @@ struct User: Codable, Sendable {
     let key: String
     let orgName: String
     let email: String
-    let password: String
+    /// Passwords must never be persisted.
+    /// Authentication uses a refresh-token stored in Keychain.
     let region: Region
     var deposits: Double
     var unitPrice: Double
@@ -21,26 +22,47 @@ struct User: Codable, Sendable {
     var customPeriodStartDate: Date? = nil
     var customPeriodEndDate: Date? = nil
     var studyUnitPrices: [String: Double]? = nil
-    var token: String? = nil
 }
 
-var SharedUsers = [User]()
+// Replaced global mutable `SharedUsers` with a MainActor-backed store.
+@MainActor
+var SharedUsers: [User] {
+    get { UserStore.shared.users }
+    set { UserStore.shared.setUsers(newValue) }
+}
 
 // User 持久化工具
 struct UserStorage {
     static let key = "userList"
+
+    /// Legacy storage (pre-fix) persisted passwords/tokens; wipe if detected.
+    private static let legacyPasswordKey = "password"
+    private static let legacyTokenKey = "token"
+
     static func save(users: [User]) {
         if let data = try? JSONEncoder().encode(users) {
             UserDefaults.standard.set(data, forKey: key)
         }
     }
+
     static func load() -> [User] {
-        guard let data = UserDefaults.standard.data(forKey: key),
-              let users = try? JSONDecoder().decode([User].self, from: data) else {
+        guard let data = UserDefaults.standard.data(forKey: key) else {
+            return []
+        }
+
+        // Migration: if legacy data includes a password/token field, clear it.
+        if let json = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]],
+           json.contains(where: { $0[legacyPasswordKey] != nil || $0[legacyTokenKey] != nil }) {
+            clear()
+            return []
+        }
+
+        guard let users = try? JSONDecoder().decode([User].self, from: data) else {
             return []
         }
         return users
     }
+
     static func clear() {
         UserDefaults.standard.removeObject(forKey: key)
     }
@@ -53,8 +75,11 @@ struct LoginView: View {
     @State private var orgName: String = ""
     @State private var email: String = ""
     @State private var password: String = ""
-    @State private var multiAccountText: String = ""
     
+    @State private var multiAccountRawText: String = ""
+    @State private var multiAccountText: String = ""
+    @State private var suppressMultiAccountOnChange: Bool = false
+
     @State private var region: Region = .china
     @State private var isMultiAccountMode: Bool = false {
         didSet {
@@ -89,6 +114,31 @@ struct LoginView: View {
                         multiAccountText: $multiAccountText,
                         region: $region
                     )
+                    .onChange(of: multiAccountText) { newValue in
+                        guard isMultiAccountMode else { return }
+                        guard !suppressMultiAccountOnChange else { return }
+
+                        // If a paste exists, treat it as the source of truth.
+                        // After importing, always clear pasteboard to reduce exposure.
+                        if UIPasteboard.general.hasStrings,
+                           let pasted = UIPasteboard.general.string,
+                           !pasted.isEmpty {
+                            importMultiAccountTextFromPasteboard(pasted)
+                            return
+                        }
+
+                        if looksLikeMaskedMultiAccountText(newValue) {
+                            // Keep the previous raw text, and just ensure UI stays masked.
+                            suppressMultiAccountOnChange = true
+                            multiAccountText = maskPasswords(in: multiAccountRawText)
+                            suppressMultiAccountOnChange = false
+                        } else {
+                        multiAccountRawText = newValue
+                            suppressMultiAccountOnChange = true
+                            multiAccountText = maskPasswords(in: multiAccountRawText)
+                            suppressMultiAccountOnChange = false
+                        }
+                    }
                                 
                     // 切换按钮（右下角）
                     HStack {
@@ -148,15 +198,9 @@ struct LoginView: View {
                 resignFirstResponder()
             }
             .onAppear {
-                // 启动时自动跳转
-                if isFirstCheck {
-                    let users = UserStorage.load()
-                    if !users.isEmpty {
-                        SharedUsers = users
-                        isBillingListActive = true
-                    }
-                    isFirstCheck = false
-                }
+                // Disable internal auto-jump; app root decides which screen to show.
+                isFirstCheck = false
+
                 // 启动网络监控
                 monitor.pathUpdateHandler = { path in
                     DispatchQueue.main.async {
@@ -168,6 +212,9 @@ struct LoginView: View {
             .onDisappear {
                 monitor.cancel()
             }
+            .onReceive(NotificationCenter.default.publisher(for: AppNotifications.didLogout)) { _ in
+                clearLoginInputs()
+            }
             // 右上角语言切换按钮
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
@@ -177,7 +224,21 @@ struct LoginView: View {
         }
         .id(langManager.currentLanguage) // 关键：语言变化时刷新整个视图
         .onAppear {
+            if SharedUsers.isEmpty {
+                clearLoginInputs()
+            }
+
             isMultiAccountMode = UserDefaults.standard.bool(forKey: "isMultiAccountMode")
+            if isMultiAccountMode {
+                // Ensure we always show masked text.
+                if multiAccountRawText.isEmpty {
+                    // Treat the initial sample text as raw text so login continues to work.
+                    multiAccountRawText = multiAccountText
+                }
+                    suppressMultiAccountOnChange = true
+                multiAccountText = maskPasswords(in: multiAccountRawText)
+                    suppressMultiAccountOnChange = false
+                }
         }
     }
     
@@ -185,26 +246,67 @@ struct LoginView: View {
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
     
+    // MARK: - Multi-account paste + masking
+
+    private func importMultiAccountTextFromPasteboard(_ pasted: String) {
+        // Store raw text for login.
+        multiAccountRawText = pasted
+
+        // Show masked version.
+        suppressMultiAccountOnChange = true
+        multiAccountText = maskPasswords(in: pasted)
+        suppressMultiAccountOnChange = false
+
+        // Clear system pasteboard to reduce exposure.
+        UIPasteboard.general.items = []
+    }
+
+    /// Detects whether the UI text is already masked (contains asterisks in the 3rd token).
+    private func looksLikeMaskedMultiAccountText(_ text: String) -> Bool {
+        let lines = text.split(whereSeparator: \.isNewline)
+        guard let first = lines.first else { return false }
+        let parts = first.split(separator: " ", omittingEmptySubsequences: true)
+        guard parts.count >= 3 else { return false }
+        return parts[2].contains("*")
+    }
+
+    /// Masks the 3rd whitespace-separated token in each line (password).
+    private func maskPasswords(in text: String) -> String {
+        let lines = text.split(whereSeparator: \.isNewline)
+        let maskedLines: [String] = lines.map { lineSub in
+            var parts = lineSub.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+            if parts.count >= 3 {
+                let pwd = parts[2]
+                let maskCount = max(8, min(14, pwd.count))
+                parts[2] = String(repeating: "*", count: maskCount)
+            }
+            return parts.joined(separator: " ")
+        }
+        return maskedLines.joined(separator: "\n")
+    }
+
     func login() async {
-        if (isMultiAccountMode && multiAccountText.isEmpty) ||
+        if (isMultiAccountMode && multiAccountRawText.isEmpty) ||
         (!isMultiAccountMode && (orgName.isEmpty || email.isEmpty || password.isEmpty)){
             alertManager.showAlert(title: Localized("alert_title"), message: Localized("alert_fill_all"))
             isLoading = false
             return
         }
         var users = [User]()
+        var passwordByKey: [String: String] = [:]
         if !isMultiAccountMode {
             let user = User(key: orgName + region.tag,
                             orgName: orgName,
                             email: email,
-                            password: password,
                             region: region,
                             deposits: 0,
                             unitPrice: 1.0,
                             billingDate: kInitialStartDate)
             users.append(user)
+            passwordByKey[user.key] = password
         } else {
-            let strArr = multiAccountText.split(separator: "\n")
+            // IMPORTANT: parse from raw_text so we preserve passwords for login.
+            let strArr = multiAccountRawText.split(separator: "\n")
             for line in strArr {
                 let components = line.split(separator: " ")
                 if components.count >= 7 {
@@ -218,12 +320,12 @@ struct LoginView: View {
                     let user = User(key: org + region.tag,
                                     orgName: org,
                                     email: email,
-                                    password: password,
                                     region: region,
                                     deposits: deposits,
                                     unitPrice: unitPrice,
                                     billingDate: billingDate)
                     users.append(user)
+                    passwordByKey[user.key] = password
                 } else {
                     alertManager.showAlert(title: Localized("alert_title"), message: Localized("alert_fill_format"))
                     isLoading = false
@@ -238,16 +340,24 @@ struct LoginView: View {
                 for user in users {
                     group.addTask {
                         do {
-                            let response = try await APIClient.login(email: user.email, password: user.password, org: user.orgName, region: user.region)
+                            guard let passwordForLogin = passwordByKey[user.key], !passwordForLogin.isEmpty else {
+                                throw NSError(domain: "Login", code: -10, userInfo: [NSLocalizedDescriptionKey: "Missing password for login."])
+                            }
+
+                            // NOTE: password is used only for this initial login call; it is never persisted.
+                            let response = try await APIClient.login(email: user.email, password: passwordForLogin, org: user.orgName, region: user.region)
+
+                            // Store tokens in Keychain for future use/renewals.
+                            try? RefreshTokenStore.save(response.RefreshToken, for: user.key)
+                            try? AccessTokenStore.save(response.Token, for: user.key)
+
                             let updateUser = User(key: user.orgName + "\(user.region.rawValue)",
                                                   orgName: user.orgName,
                                                   email: user.email,
-                                                  password: user.password,
                                                   region: user.region,
                                                   deposits: user.deposits,
                                                   unitPrice: user.unitPrice,
-                                                  billingDate: user.billingDate,
-                                                  token: response.Token)
+                                                  billingDate: user.billingDate)
                             return .success((updateUser, response))
                         } catch {
                             return .failure(error)
@@ -283,8 +393,23 @@ struct LoginView: View {
                 UserStorage.save(users: updatedUsers)
                 isBillingListActive = true
                 isLoading = false
+
+                // Inform app root that login completed.
+                NotificationCenter.default.post(name: AppNotifications.didLogin, object: nil)
             }
         }
+    }
+
+    private func clearLoginInputs() {
+        password = ""
+        multiAccountRawText = ""
+        multiAccountText = ""
+
+        suppressMultiAccountOnChange = true
+        suppressMultiAccountOnChange = false
+
+        isBillingListActive = false
+        isLoading = false
     }
 }
 
@@ -304,6 +429,7 @@ struct LoginInputArea: View {
                     .lineLimit(2)
                 ZStack(alignment: .topLeading) {
                     ScrollView(.horizontal, showsIndicators: true) {
+                        // Editor always edits RAW text.
                         SingleLineTextEditor(text: $multiAccountText)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 15)
@@ -314,7 +440,7 @@ struct LoginInputArea: View {
                         RoundedRectangle(cornerRadius: 8)
                             .stroke(.gray, lineWidth: 1 / UIScreen.main.scale)
                     )
-                    // 仅当multiAccountText为空时显示示例说明
+
                     if multiAccountText.isEmpty {
                         let exampleString = Localized("login_multi_example")
                         Text(AttributedString(exampleString))

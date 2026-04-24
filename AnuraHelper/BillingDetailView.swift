@@ -224,22 +224,26 @@ struct BillingDetailView: View {
             Button(Localized("add_deposits")) {
                 if let newValue = Double(tempDepositsValue) {
                     org.totalDeposits += newValue
-                    if let idx = SharedUsers.firstIndex(where: { $0.orgName == org.name }) {
-                        var user = SharedUsers[idx]
-                        user.deposits = newValue
-                        SharedUsers[idx] = user
-                        UserStorage.save(users: SharedUsers)
+                    Task { @MainActor in
+                        if let idx = SharedUsers.firstIndex(where: { $0.orgName == org.name }) {
+                            var user = SharedUsers[idx]
+                            user.deposits = newValue
+                            SharedUsers[idx] = user
+                            UserStorage.save(users: SharedUsers)
+                        }
                     }
                 }
             }
             Button(Localized("edit_deposits")) {
                 if let newValue = Double(tempDepositsValue) {
                     org.totalDeposits = newValue
-                    if let idx = SharedUsers.firstIndex(where: { $0.orgName == org.name }) {
-                        var user = SharedUsers[idx]
-                        user.deposits = newValue
-                        SharedUsers[idx] = user
-                        UserStorage.save(users: SharedUsers)
+                    Task { @MainActor in
+                        if let idx = SharedUsers.firstIndex(where: { $0.orgName == org.name }) {
+                            var user = SharedUsers[idx]
+                            user.deposits = newValue
+                            SharedUsers[idx] = user
+                            UserStorage.save(users: SharedUsers)
+                        }
                     }
                 }
             }
@@ -254,12 +258,14 @@ struct BillingDetailView: View {
                     org.unitPrice = newValue
                     org.resetStudyUnitPrice()
                     org.studies = org.studies // 触发刷新
-                    if let idx = SharedUsers.firstIndex(where: { $0.orgName == org.name }) {
-                        var user = SharedUsers[idx]
-                        user.unitPrice = newValue
-                        user.studyUnitPrices = nil
-                        SharedUsers[idx] = user
-                        UserStorage.save(users: SharedUsers)
+                    Task { @MainActor in
+                        if let idx = SharedUsers.firstIndex(where: { $0.orgName == org.name }) {
+                            var user = SharedUsers[idx]
+                            user.unitPrice = newValue
+                            user.studyUnitPrices = nil
+                            SharedUsers[idx] = user
+                            UserStorage.save(users: SharedUsers)
+                        }
                     }
                 }
             }
@@ -277,13 +283,15 @@ struct BillingDetailView: View {
                     if let idx1 = org.studies.firstIndex(where: { $0.ID == editingStudy.ID }) {
                         org.studies[idx1].unitPrice = newValue
                         org.studies = org.studies // 触发刷新
-                        if let idx = SharedUsers.firstIndex(where: { $0.orgName == org.name }) {
-                            var user = SharedUsers[idx]
-                            var studyUnitPrice = user.studyUnitPrices ?? [:]
-                            studyUnitPrice[editingStudy.ID] = newValue
-                            user.studyUnitPrices = studyUnitPrice
-                            SharedUsers[idx] = user
-                            UserStorage.save(users: SharedUsers)
+                        Task { @MainActor in
+                            if let idx = SharedUsers.firstIndex(where: { $0.orgName == org.name }) {
+                                var user = SharedUsers[idx]
+                                var studyUnitPrice = user.studyUnitPrices ?? [:]
+                                studyUnitPrice[editingStudy.ID] = newValue
+                                user.studyUnitPrices = studyUnitPrice
+                                SharedUsers[idx] = user
+                                UserStorage.save(users: SharedUsers)
+                            }
                         }
                     }
                 }
@@ -318,13 +326,15 @@ struct BillingDetailView: View {
                 if org.billingDate != tempBillingDate {
                     org.billingDate = tempBillingDate
                     billingDateString = org.billingDate.yyyyMMddDateString
-                    if let idx = SharedUsers.firstIndex(where: { $0.orgName == org.name }) {
-                        var user = SharedUsers[idx]
-                        user.billingDate = org.billingDate
-                        SharedUsers[idx] = user
-                        UserStorage.save(users: SharedUsers)
-                        // 更新billingSuccess数据
-                        updateStudies()
+                    Task { @MainActor in
+                        if let idx = SharedUsers.firstIndex(where: { $0.orgName == org.name }) {
+                            var user = SharedUsers[idx]
+                            user.billingDate = org.billingDate
+                            SharedUsers[idx] = user
+                            UserStorage.save(users: SharedUsers)
+                            // 更新billingSuccess数据
+                            updateStudies()
+                        }
                     }
                 }
             }
@@ -381,7 +391,6 @@ struct BillingDetailView: View {
                 }
                 isRefreshing = false
             } catch {
-                print("getData error: \(error.localizedDescription)")
                 isRefreshing = false
                 alertManager.showAlert(title: Localized("alert_title"), message: Localized("Error: \(error.localizedDescription)"))
             }

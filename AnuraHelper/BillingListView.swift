@@ -134,6 +134,10 @@ struct BillingListView: View {
     @State private var isExpanded = false
     @State private var currentTask: Task<Void, Never>? = nil // 新增: 当前请求任务
     
+    private var logoutPublisher: NotificationCenter.Publisher {
+        NotificationCenter.default.publisher(for: AppNotifications.didLogout)
+    }
+
     var body: some View {
         NavigationView {
             VStack(spacing: 0) {
@@ -303,8 +307,9 @@ struct BillingListView: View {
                             .buttonStyle(PlainButtonStyle())
                             
                             BillingOrgCard(org: org)
-                                .disabled(true)
+                                .allowsHitTesting(false)
                         }
+                        .contentShape(Rectangle())
                         .listRowSeparator(.hidden)
                         .listRowBackground(Color.clear)
                         .listRowInsets(EdgeInsets(top: index == 0 ? 20 : 0, leading: 20, bottom: 10, trailing: 20))
@@ -316,10 +321,8 @@ struct BillingListView: View {
                 HStack {
                     Button(action: {
                         alertManager.showAlert(title: Localized("alert_title"), message: Localized("alert_logout_confirm")) {
-                            currentTask?.cancel()
-                            presentationMode.wrappedValue.dismiss()
-                            SharedUsers.removeAll()
-                            UserStorage.clear()
+                            // Trigger app-wide logout. App root will switch to LoginView.
+                            NotificationCenter.default.post(name: AppNotifications.didLogout, object: nil)
                         }
                     }) {
                         Image(systemName: "arrow.left.to.line.square")
@@ -493,6 +496,9 @@ struct BillingListView: View {
             }
         }
         .navigationBarHidden(true)
+        .onReceive(logoutPublisher) { _ in
+            handleLogout()
+        }
         .onAppear {
             if orgList.orgs.isEmpty && !isRefreshing {
                 if let period = SharedUsers.first?.period {
@@ -521,6 +527,27 @@ struct BillingListView: View {
                 performFilter(selectedFilter)
             }
         }
+    }
+    
+    private func handleLogout() {
+        // Cancel in-flight work and UI timers.
+        currentTask?.cancel()
+        progressTimer?.invalidate()
+        progressTimer = nil
+
+        // Clear in-memory + persisted users.
+        let keys = SharedUsers.map { $0.key }
+        SharedUsers.removeAll()
+        UserStorage.clear()
+
+        // Clear tokens.
+        for key in keys {
+            try? AccessTokenStore.delete(for: key)
+            try? RefreshTokenStore.delete(for: key)
+        }
+
+        // IMPORTANT: do NOT post AppNotifications.didLogout here.
+        // This method is invoked *because* of that notification.
     }
     
     func requestData() {
@@ -715,7 +742,6 @@ struct BillingListView: View {
                 orgList.updateTime = Date()
                 orgList.isUpdateFail = true
                 if SharedUsers.count != 0 {
-                    print("getData error: \(error.localizedDescription)")
                     alertManager.showAlert(title: Localized("alert_title"), message: Localized("Error: \(error.localizedDescription)"))
                 }
             }
